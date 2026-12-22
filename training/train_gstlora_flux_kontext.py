@@ -408,11 +408,14 @@ def main():
                 orig_inp_shape = noisy_model_input.shape
                 latent_model_input = torch.cat([noisy_model_input, image_latents], dim=1)
 
+                # 关闭LoRA
                 transformer.set_adapters([args.lora_name], [0])
+                # 使用保持图像不变的指令 计算参考速度
                 gt_model_pred_neutral = get_gt_model_pred(transformer, latent_model_input, timesteps, guidance, neutral_pooled_prompt_embeds, neutral_prompt_embeds, neutral_text_ids, latent_ids, orig_inp_shape)
 
-                # Set scales
+                # Set scales 开启LoRA
                 transformer.set_adapters([args.lora_name], [1])
+                # 使用原始编辑指令 计算预测速度
                 model_pred = transformer(
                     hidden_states=latent_model_input,
                     timestep=timesteps / 1000, # YiYi notes: divide it by 1000 for now because we scale it by 1000 in the transformer model
@@ -427,6 +430,7 @@ def main():
 
                 weighting = compute_loss_weighting_for_sd3(weighting_scheme="none", sigmas=sigmas) # TODO: make it argument (same as the one used in compute_density_for_timestep_sampling)
                 target = gt_model_pred_neutral # instead of (noise - model_input)
+                # 计算两者的均方误差
                 loss = torch.mean(
                     (weighting.float() * (model_pred.float() - target.float()) ** 2).reshape(target.shape[0], -1),
                     1,

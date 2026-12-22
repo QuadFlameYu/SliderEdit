@@ -10,6 +10,7 @@ def flux_kontext_find_substring_token_indices(prompt: str, substr: str, tokenize
 
     substr_tokens = tokenizer(substr).input_ids[:-1]
 
+    # 定位子指令的位置
     start_idx = -1
     for i in range(len(prompt_tokens) - len(substr_tokens) + 1):
         if prompt_tokens[i:i+len(substr_tokens)] == substr_tokens:

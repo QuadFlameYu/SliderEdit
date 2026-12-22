@@ -6,7 +6,7 @@ from slideredit.utils import inject_selective_lora_modules, flux_kontext_find_su
 from peft.tuners.lora.layer import Linear as PeftLoRALinear
 from slideredit.utils.selective_lora import _get_parent
 
-
+# LoRA作用的模块
 LORA_TARGET_MODULES = [
     "attn.add_k_proj",
     "attn.add_q_proj",
@@ -22,7 +22,7 @@ class LoRAAdapterType(Enum):
     GSTLORA = "gstlora"
     STLORA = "stlora"
 
-
+# 构造一个新的类 继承自Diffusers的FluxKontextPipeline这个类
 class SliderEditFluxKontextPipeline(FluxKontextPipeline):
     @classmethod
     def from_pretrained(cls, *args, **kwargs):
@@ -74,7 +74,7 @@ class SliderEditFluxKontextPipeline(FluxKontextPipeline):
             prompt=prompt,
             subprompts=subprompts_list,
             control_weights=slider_alpha_list,
-            tokenizer=self.tokenizer_2,
+            tokenizer=self.tokenizer_2,            # 使用T5分词器
             token_indices_finder_fn=flux_kontext_find_substring_token_indices,
             device=self.device,
             dtype=torch.bfloat16
@@ -86,12 +86,13 @@ class SliderEditFluxKontextPipeline(FluxKontextPipeline):
         
         return out
 
+    # 实现_call_这个方法可以使得该类的实例像函数一样被调用 所以就有result = pip(...)
     def __call__(self, **kwargs):
-        if self.loaded_adapter.value == LoRAAdapterType.NONE.value:
+        if self.loaded_adapter.value == LoRAAdapterType.NONE.value:             # 原始FLUX
             return super().__call__(**kwargs)
-        elif self.loaded_adapter.value == LoRAAdapterType.GSTLORA.value:
+        elif self.loaded_adapter.value == LoRAAdapterType.GSTLORA.value:        # GSTLoRA
             return self._gstlora_forward(**kwargs)
-        elif self.loaded_adapter.value == LoRAAdapterType.STLORA.value:
+        elif self.loaded_adapter.value == LoRAAdapterType.STLORA.value:         # STLoRA
             return self._stlora_forward(**kwargs)
         else:
             raise ValueError(f"Unknown loaded_adapter: {self.loaded_adapter}")
