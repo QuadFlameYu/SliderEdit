@@ -19,6 +19,7 @@ WEIGHTS = ROOT / "checkpoints/example_training_gstlora_iter500.safetensors"
 SEED = 0
 DEFAULT_SIZE = 384
 DEFAULT_STEPS = 16
+FIRST_GPU_BLOCKS = 10
 
 # None 表示完全不加载适配器，不能用已加载适配器的零权重结果替代。
 CONTROLS = {"flux": None, "alpha_0": 0.0, "alpha_1": 1.0, "alpha_-1": -1.0}
@@ -101,40 +102,147 @@ def comparison(output, names, filename, size):
     sheet.save(output / filename)
 
 
+def transformer_device_map(double_count, single_count):
+    """按完整的 Block 分卡，避免拆开同一个注意力或残差分支。"""
+    if double_count <= FIRST_GPU_BLOCKS or single_count < 1:
+        raise ValueError("当前双卡划分需要 FLUX-Kontext 的双流和单流结构。")
+    placement = {
+        "pos_embed": 0, "time_text_embed": 0, "context_embedder": 0, "x_embedder": 0,
+        "norm_out": 1, "proj_out": 1,
+    }
+    for i in range(double_count):
+        placement[f"transformer_blocks.{i}"] = 0 if i < FIRST_GPU_BLOCKS else 1
+    for i in range(single_count):
+        placement[f"single_transformer_blocks.{i}"] = 1
+    return placement
+
+
+def placement_key(name):
+    parts = name.split(".")
+    if parts[0] in ("transformer_blocks", "single_transformer_blocks"):
+        return ".".join(parts[:2])
+    return parts[0]
+
+
+def check_dual_layout(model):
+    """仅用本地索引核对层名，无需加载权重或导入 CUDA。"""
+    folder = model / "transformer"
+    config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+    placement = transformer_device_map(config["num_layers"], config["num_single_layers"])
+    index = folder / "diffusion_pytorch_model.safetensors.index.json"
+    keys = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+    # 位置编码模块没有需要加载的权重。
+    mismatch = {placement_key(name) for name in keys} ^ (set(placement) - {"pos_embed"})
+    if mismatch:
+        raise ValueError(f"Transformer 索引与双卡方案不匹配：{sorted(mismatch)}")
+    print(f"双卡索引核对通过：主卡前 {FIRST_GPU_BLOCKS} 个双流块，其余块在第二张卡。")
+
+
+def place_on_two_gpus(pipe):
+    """先在 CPU 上注入 LoRA，再一次性分配权重。推理期间不卸载权重。"""
+    from accelerate import dispatch_model
+
+    transformer = pipe.transformer
+    placement = transformer_device_map(
+        len(transformer.transformer_blocks), len(transformer.single_transformer_blocks)
+    )
+    for name in ("text_encoder", "text_encoder_2", "vae"):
+        print(f"正在将 {name} 放到 cuda:0", flush=True)
+        getattr(pipe, name).to("cuda:0")
+    print("正在将 Transformer 分配到两张卡", flush=True)
+    # 每个 Block 都要对齐时间嵌入和旋转位置编码，最终速度预测返回主卡给调度器。
+    dispatch_model(transformer, device_map=placement, main_device=0)
+    for name, param in transformer.named_parameters():
+        key = placement_key(name)
+        if not param.is_cuda or param.device.index != placement[key]:
+            raise RuntimeError(f"分卡检查失败：{name} 位于 {param.device}，预期 cuda:{placement[key]}")
+    if str(pipe._execution_device) != "cuda:0":
+        raise RuntimeError(f"Pipeline 主设备异常：{pipe._execution_device}")
+
+
 def generate_group(model, image, output, cases, report):
     import torch
     from slideredit.pipelines import SliderEditFluxKontextPipeline
 
-    # 先在 CPU 上完成适配器注入，再设置逐层卸载，避免对已卸载的参数执行设备迁移。
+    # load_gstlora 内部会移动整个 Transformer，因此必须在分卡之前调用。
+    dual = report["settings"]["offload"] == "none"
+    devices = (0, 1) if dual else (0,)
     use_adapter = "flux" not in cases
+    timings = {}
+
+    def finish_stage(stage, start):
+        for device in devices:
+            torch.cuda.synchronize(device)
+        timings[stage] = round(time.perf_counter() - start, 2)
+        print(f"{stage} 完成，用时 {timings[stage]} 秒", flush=True)
+
     print("加载 FLUX + GSTLoRA" if use_adapter else "加载无适配器的 FLUX", flush=True)
+    start = time.perf_counter()
     pipe = SliderEditFluxKontextPipeline.from_pretrained(
         str(model), torch_dtype=torch.bfloat16, local_files_only=True, low_cpu_mem_usage=True
     )
+    finish_stage("load_flux", start)
     if use_adapter:
+        start = time.perf_counter()
         pipe.load_gstlora(str(WEIGHTS))
         if "gstlora" not in getattr(pipe.transformer, "peft_config", {}):
             raise RuntimeError("未找到 GSTLoRA 适配器，请核对权重和 PEFT 版本。")
-    pipe.enable_sequential_cpu_offload()
+        finish_stage("load_gstlora", start)
+    start = time.perf_counter()
+    if dual:
+        place_on_two_gpus(pipe)
+    else:
+        pipe.enable_sequential_cpu_offload()
+    finish_stage("placement", start)
+    report.setdefault("loads", []).append({
+        "cases": list(cases), "seconds": timings,
+        "visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "allocated_GiB": {f"cuda:{i}": round(torch.cuda.memory_allocated(i) / 2**30, 3) for i in devices},
+    })
+    save_report(output, report)
 
+    # 只记录首次进入去噪的时刻，便于分辨等待发生在编码阶段还是 Transformer 内部。
+    def log_first_forward(module, inputs):
+        print(f"开始第一次 Transformer 前向，调用管线后已过 {time.perf_counter() - start:.2f} 秒", flush=True)
+        handle.remove()
+
+    handle = pipe.transformer.register_forward_pre_hook(log_first_forward)
     for name, alpha in cases.items():
         print(f"开始生成 {name}", flush=True)
-        torch.cuda.synchronize()
-        torch.cuda.reset_peak_memory_stats()
+        for device in devices:
+            torch.cuda.synchronize(device)
+            torch.cuda.reset_peak_memory_stats(device)
         start = time.perf_counter()
+        progress = {}
+
+        def step_end(pipeline, step, timestep, callback_kwargs):
+            if step == 0:
+                for device in devices:
+                    torch.cuda.synchronize(device)
+                progress["first_step_seconds"] = round(time.perf_counter() - start, 2)
+                print(f"从调用管线到首步去噪完成：{progress['first_step_seconds']} 秒", flush=True)
+            return callback_kwargs
+
         # 每次都新建同一种子的生成器，复用生成器会让随机序列向后推进。
         generator = torch.Generator(device="cpu").manual_seed(SEED)
         kwargs = {} if alpha is None else {"slider_alpha": alpha}
-        result = pipe(image=image.copy(), generator=generator, **report["settings"]["inference"], **kwargs).images[0]
-        torch.cuda.synchronize()
+        result = pipe(
+            image=image.copy(), generator=generator, callback_on_step_end=step_end,
+            **report["settings"]["inference"], **kwargs
+        ).images[0]
+        for device in devices:
+            torch.cuda.synchronize(device)
         seconds = round(time.perf_counter() - start, 2)
-        peak = round(torch.cuda.max_memory_allocated() / 2**30, 3)
+        peaks = {f"cuda:{i}": round(torch.cuda.max_memory_allocated(i) / 2**30, 3) for i in devices}
         if result.size != image.size:
             raise RuntimeError(f"实际输出尺寸 {result.size} 与设定尺寸 {image.size} 不一致。")
         result.save(output / f"{name}.png")
-        report["results"][name] = {"alpha": alpha, "seconds": seconds, "peak_allocated_GiB": peak}
+        report["results"][name] = {
+            "alpha": alpha, "seconds": seconds, **progress,
+            "peak_allocated_GiB": max(peaks.values()), "peaks_by_device_GiB": peaks,
+        }
         save_report(output, report)
-        print(f"{name} 完成，推理用时 {seconds} 秒，峰值显存 {peak} GiB", flush=True)
+        print(f"{name} 完成，推理用时 {seconds} 秒，各卡峰值分配显存（GiB）{peaks}", flush=True)
 
 
 def save_report(output, report):
@@ -148,6 +256,7 @@ def main():
     parser.add_argument("--size", type=int, default=DEFAULT_SIZE, help="正方形边长，须为 16 的正整数倍（默认 384）")
     parser.add_argument("--steps", type=int, default=DEFAULT_STEPS, help="推理步数（默认 16）")
     parser.add_argument("--check", action="store_true", help="只检查本地输入，不加载模型、不写结果")
+    parser.add_argument("--dual-gpu", action="store_true", help="两张可见 GPU 常驻权重，默认单卡逐层 CPU 卸载")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--benchmark", action="store_true", help="只测 GSTLoRA 的 α=1，同配置可复用，重测请指定新目录")
     mode.add_argument("--sweep", action="store_true", help="在四组对照基础上补齐作者的六档滑块")
@@ -164,9 +273,13 @@ def main():
     folder = "stage1_gstlora"
     if (args.size, args.steps) != (DEFAULT_SIZE, DEFAULT_STEPS):
         folder += f"_{args.size}px_{args.steps}steps"
+    if args.dual_gpu:
+        folder += "_dual"
     output = (args.output_dir or ROOT / "outputs" / folder).resolve()
     print(f"推理配置：{args.size}×{args.size}，{args.steps} 步，结果目录：{output}", flush=True)
     hashes = check_inputs(model)
+    if args.dual_gpu:
+        check_dual_layout(model)
     with Image.open(IMAGE) as source:
         image = ImageOps.fit(source.convert("RGB"), (args.size, args.size))
     if args.check:
@@ -178,14 +291,23 @@ def main():
     os.environ["HF_HUB_OFFLINE"] = "1"
     import torch
 
-    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
-        raise RuntimeError("当前进程未找到支持 BF16 的 CUDA 显卡，请检查所选 GPU 和 Python 环境。")
+    if args.dual_gpu and torch.cuda.device_count() != 2:
+        raise RuntimeError("双卡模式需要恰好两张可见显卡，请用 CUDA_VISIBLE_DEVICES 指定两张空闲卡。")
+    if not torch.cuda.is_available():
+        raise RuntimeError("当前进程未找到 CUDA 显卡。")
+    for i in range(2 if args.dual_gpu else 1):
+        with torch.cuda.device(i):
+            if not torch.cuda.is_bf16_supported():
+                raise RuntimeError(f"cuda:{i} 不支持 BF16。")
+            print(f"cuda:{i}：{torch.cuda.get_device_name(i)}，可用显存 {torch.cuda.mem_get_info()[0] / 2**30:.2f} GiB")
     settings = {
         "base_model": str(model), "inputs_sha256": hashes, "seed": SEED, "inference": options,
         "dtype": "bfloat16", "offload": "sequential_cpu", "gpu": torch.cuda.get_device_name(0),
         "versions": {pkg: version(pkg) for pkg in ("torch", "diffusers", "accelerate", "peft", "transformers")},
     }
-    print(f"当前 GPU：{settings['gpu']}，可用显存 {torch.cuda.mem_get_info()[0] / 2**30:.2f} GiB")
+    if args.dual_gpu:
+        settings.update(offload="none", second_gpu=torch.cuda.get_device_name(1),
+                        first_gpu_double_blocks=FIRST_GPU_BLOCKS)
     output.mkdir(parents=True, exist_ok=True)
     log = output / "run.json"
     if log.exists():
@@ -220,7 +342,7 @@ def main():
             print("已复用 α=1 的记录，本次未重新推理。重测请用 --output-dir 指定新目录。")
         stats = report["results"]["alpha_1"]
         print(f"单张测试 α=1：推理 {stats['seconds']} 秒（不含加载），"
-              f"PyTorch 峰值分配显存 {stats['peak_allocated_GiB']} GiB。请查看 {output / 'alpha_1.png'}")
+              f"单卡最高分配显存 {stats['peak_allocated_GiB']} GiB。请查看 {output / 'alpha_1.png'}")
         return
 
     comparison(output, ["input", "flux", "alpha_0", "alpha_1", "alpha_-1"], "controls.png", args.size)
