@@ -138,6 +138,35 @@ def check_dual_layout(model):
     print(f"双卡索引核对通过：主卡前 {FIRST_GPU_BLOCKS} 个双流块，其余块在第二张卡。")
 
 
+def place_on_single_gpu(pipe):
+    """将 FLUX 的全部模型权重和已注入的适配器常驻在第一张可见卡。"""
+    import torch
+
+    device = torch.device("cuda:0")
+    components = ("text_encoder", "text_encoder_2", "vae", "transformer")
+    # 权重大小只给出显存需求的下限，推理还需要激活和临时张量。
+    weight_bytes = sum(
+        p.numel() * p.element_size()
+        for name in components for p in getattr(pipe, name).parameters()
+    )
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    if free_bytes < weight_bytes:
+        raise RuntimeError(
+            f"单卡常驻仅权重就需要约 {weight_bytes / 2**30:.2f} GiB，"
+            f"cuda:0 当前可用 {free_bytes / 2**30:.2f} GiB。请换用更大显存的空闲卡。"
+        )
+    # 只移动设备，保留各层和适配器已经加载的精度。
+    for name in components:
+        print(f"正在将 {name} 放到 {device}", flush=True)
+        module = getattr(pipe, name)
+        module.to(device)
+        for key, param in module.named_parameters():
+            if param.device != device:
+                raise RuntimeError(f"单卡常驻检查失败：{name}.{key} 位于 {param.device}，预期 {device}")
+    if pipe._execution_device != device:
+        raise RuntimeError(f"Pipeline 主设备异常：{pipe._execution_device}")
+
+
 def place_on_two_gpus(pipe):
     """先在 CPU 上注入 LoRA，再一次性分配权重。推理期间不卸载权重。"""
     from accelerate import dispatch_model
@@ -160,13 +189,12 @@ def place_on_two_gpus(pipe):
         raise RuntimeError(f"Pipeline 主设备异常：{pipe._execution_device}")
 
 
-def generate_group(model, image, output, cases, report):
+def generate_group(model, image, output, cases, report, placement):
     import torch
     from slideredit.pipelines import SliderEditFluxKontextPipeline
 
     # load_gstlora 内部会移动整个 Transformer，因此必须在分卡之前调用。
-    dual = report["settings"]["offload"] == "none"
-    devices = (0, 1) if dual else (0,)
+    devices = (0, 1) if placement == "dual_gpu" else (0,)
     use_adapter = "flux" not in cases
     timings = {}
 
@@ -189,10 +217,14 @@ def generate_group(model, image, output, cases, report):
             raise RuntimeError("未找到 GSTLoRA 适配器，请核对权重和 PEFT 版本。")
         finish_stage("load_gstlora", start)
     start = time.perf_counter()
-    if dual:
+    if placement == "dual_gpu":
         place_on_two_gpus(pipe)
-    else:
+    elif placement == "single_gpu":
+        place_on_single_gpu(pipe)
+    elif placement == "sequential_cpu":
         pipe.enable_sequential_cpu_offload()
+    else:
+        raise ValueError(f"未知的设备模式：{placement}")
     finish_stage("placement", start)
     report.setdefault("loads", []).append({
         "cases": list(cases), "seconds": timings,
@@ -256,7 +288,12 @@ def main():
     parser.add_argument("--size", type=int, default=DEFAULT_SIZE, help="正方形边长，须为 16 的正整数倍（默认 384）")
     parser.add_argument("--steps", type=int, default=DEFAULT_STEPS, help="推理步数（默认 16）")
     parser.add_argument("--check", action="store_true", help="只检查本地输入，不加载模型、不写结果")
-    parser.add_argument("--dual-gpu", action="store_true", help="两张可见 GPU 常驻权重，默认单卡逐层 CPU 卸载")
+    placement = parser.add_mutually_exclusive_group()
+    placement.add_argument("--single-gpu", dest="placement", action="store_const", const="single_gpu",
+                           help="单卡常驻全部权重，使用 cuda:0，不启用 CPU 卸载")
+    placement.add_argument("--dual-gpu", dest="placement", action="store_const", const="dual_gpu",
+                           help="双卡常驻权重，需恰好两张可见 GPU")
+    parser.set_defaults(placement="sequential_cpu")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--benchmark", action="store_true", help="只测 GSTLoRA 的 α=1，同配置可复用，重测请指定新目录")
     mode.add_argument("--sweep", action="store_true", help="在四组对照基础上补齐作者的六档滑块")
@@ -273,12 +310,14 @@ def main():
     folder = "stage1_gstlora"
     if (args.size, args.steps) != (DEFAULT_SIZE, DEFAULT_STEPS):
         folder += f"_{args.size}px_{args.steps}steps"
-    if args.dual_gpu:
+    if args.placement == "dual_gpu":
         folder += "_dual"
+    elif args.placement == "single_gpu":
+        folder += "_single"
     output = (args.output_dir or ROOT / "outputs" / folder).resolve()
-    print(f"推理配置：{args.size}×{args.size}，{args.steps} 步，结果目录：{output}", flush=True)
+    print(f"推理配置：{args.size}×{args.size}，{args.steps} 步，设备模式：{args.placement}，结果目录：{output}", flush=True)
     hashes = check_inputs(model)
-    if args.dual_gpu:
+    if args.placement == "dual_gpu":
         check_dual_layout(model)
     with Image.open(IMAGE) as source:
         image = ImageOps.fit(source.convert("RGB"), (args.size, args.size))
@@ -291,11 +330,11 @@ def main():
     os.environ["HF_HUB_OFFLINE"] = "1"
     import torch
 
-    if args.dual_gpu and torch.cuda.device_count() != 2:
+    if args.placement == "dual_gpu" and torch.cuda.device_count() != 2:
         raise RuntimeError("双卡模式需要恰好两张可见显卡，请用 CUDA_VISIBLE_DEVICES 指定两张空闲卡。")
     if not torch.cuda.is_available():
         raise RuntimeError("当前进程未找到 CUDA 显卡。")
-    for i in range(2 if args.dual_gpu else 1):
+    for i in range(2 if args.placement == "dual_gpu" else 1):
         with torch.cuda.device(i):
             if not torch.cuda.is_bf16_supported():
                 raise RuntimeError(f"cuda:{i} 不支持 BF16。")
@@ -305,9 +344,12 @@ def main():
         "dtype": "bfloat16", "offload": "sequential_cpu", "gpu": torch.cuda.get_device_name(0),
         "versions": {pkg: version(pkg) for pkg in ("torch", "diffusers", "accelerate", "peft", "transformers")},
     }
-    if args.dual_gpu:
+    # 保持旧模式的记录格式不变，已有单卡卸载和双卡实验仍可断点续跑。
+    if args.placement == "dual_gpu":
         settings.update(offload="none", second_gpu=torch.cuda.get_device_name(1),
                         first_gpu_double_blocks=FIRST_GPU_BLOCKS)
+    elif args.placement == "single_gpu":
+        settings.update(offload="none", placement="single_gpu")
     output.mkdir(parents=True, exist_ok=True)
     log = output / "run.json"
     if log.exists():
@@ -331,11 +373,11 @@ def main():
         if k not in report["results"] or not (output / f"{k}.png").is_file()
     }
     if "flux" in pending:
-        generate_group(model, image, output, {"flux": pending.pop("flux")}, report)
+        generate_group(model, image, output, {"flux": pending.pop("flux")}, report, args.placement)
         gc.collect()
         torch.cuda.empty_cache()
     if pending:
-        generate_group(model, image, output, pending, report)
+        generate_group(model, image, output, pending, report, args.placement)
 
     if args.benchmark:
         if not pending:
